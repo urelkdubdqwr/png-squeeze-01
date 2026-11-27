@@ -1,9 +1,12 @@
 // png-squeeze-01 entry: lossless PNG squeezer.
 // Per instance: decode the stored PNG; screen colour forms and filter choices at zlib level 6
-// (forms whose cheap probe is far behind are pruned, the per-row trial runs on the best form
-// only); re-deflate the best few candidates at the level-9 parameter sets that win; finally the
-// winning stream of each small instance is recompressed by an optimal-parsing deflate (zopfli,
-// vendored under vendor/), under a fixed per-instance size gate and a fixed total work budget.
+// (forms whose cheap probe is far behind are pruned; the per-row trial runs on the best form of
+// the small streams only); re-deflate the best few candidates at the level-9 parameter sets that
+// win; finally, on streams small enough for it, rank the surviving candidates by their level-9
+// stream (the rank the optimal-parse pass agrees with, not the level-6 one) and recompress the
+// best by an optimal-parse deflate (zopfli, vendored under vendor/) — the second mid-size stream
+// gets one pass too (the first mid one's gain is the smallest per second of the bigs), under
+// fixed counts so the work stays inside the set's single wall.
 // Deterministic: no clock reads, no environment reads beyond the input/output directories, work
 // bounded by data sizes only, so the two required executions answer identically.
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, copyFileSync } from 'node:fs';
@@ -19,29 +22,32 @@ const zopfli = (data, opts) =>
   new Promise((res, rej) => zopfliMod.zlib(data, opts, (e, o) => (e ? rej(e) : res(o))));
 
 const Z6 = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
+const L9 = { level: 9, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
 // The level-9 sets that win on this kind of data; every pick is tried at each.
 const DEFLATES = [
   { level: 9, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY },
   { level: 9, memLevel: 8, strategy: constants.Z_FILTERED },
 ];
 // Screen: fixed filter 0 plus the two row heuristics; the per-row trial (`brute`) runs on the
-// form the screen likes best. The other fixed filters never won a file here, and the trial
-// covers their per-row versions.
+// best form of the small streams (on the big ones it never won a file here). The other fixed
+// filters never won either, and the trial covers their per-row versions.
 const CHEAP = [0, 'pairs', 'minsum'];
 const CHOICES = [0, 'minsum', 'pairs'];
 const PNG_OVERHEAD = 57; // signature 8 + IHDR 25 + IEND 12 + IDAT framing 12
 const BRUTE_CONTEXT = 32768;
-// Optimal-parse work budget: only streams this small are recompressed, and the sum of their
-// sizes is capped, so the pass always fits the set's single wall.
-const ZOPFLI_MAX_RAW = 1_200_000;
+// Optimal-parse budget: every stream up to SMALL_MAX gets the pass; of the mid-size streams only
+// the second in instance order gets one (fixed counts: the total work is a function of the data
+// alone, never of the clock).
+const SMALL_MAX = 1_200_000;
+const MEDIUM_MAX = 3_800_000;
+const MEDIUM_PASSES = 1;
 const ZOPFLI_ITERS = 1;
-const ZOPFLI_WORK_CAP = 5_000_000;
 
 const chunkBytes = (form) =>
   (form.plte === null ? 0 : 12 + form.plte.length) + (form.trns === null ? 0 : 12 + form.trns.length);
 
-// Each row's filter picked by deflating its five trials after the previous 32 KiB (the kit's
-// brute at level 4 / memLevel 8: as good as the kit's own here and never the slower one).
+// Each row's filter picked by deflating its five trials after the previous 32 KiB (level 4 /
+// memLevel 8: as good as the kit's own here and never the slower one).
 function filteredBrute(samples, width, height, bpp) {
   const stride = width * bpp;
   const raw = new Uint8Array(height * (stride + 1));
@@ -73,7 +79,8 @@ function filteredBrute(samples, width, height, bpp) {
   return raw;
 }
 
-let zopfliWork = 0;
+let mediumPasses = MEDIUM_PASSES;
+let mediumSeen = 0;
 
 for (const id of readdirSync(I).sort()) {
   if (!/^i\d+$/.test(id)) continue;
@@ -92,7 +99,7 @@ for (const id of readdirSync(I).sort()) {
   const { rgba, width, height } = img;
 
   // Phase A: cheap probe per form first, drop forms far behind the best, then screen the
-  // remaining forms; the per-row trial runs on the best-scoring form.
+  // remaining forms; the per-row trial runs on the best form of the small streams.
   const forms = formsOf(rgba).map((form) => ({ form, chunks: chunkBytes(form), probe: Infinity, cache: new Map() }));
   for (const f of forms) {
     for (const choice of CHEAP) {
@@ -102,6 +109,7 @@ for (const id of readdirSync(I).sort()) {
     }
   }
   const bestProbe = Math.min(...forms.map((f) => f.probe));
+  const small = forms.some((f) => f.cache.get(0).length <= SMALL_MAX);
   const cands = [];
   for (const f of forms) {
     if (f.probe > bestProbe * 1.1) continue; // a form this far behind at level 6 cannot win
@@ -112,11 +120,13 @@ for (const id of readdirSync(I).sort()) {
     }
   }
   const topForm = cands.reduce((a, b) => (b.w6 < a.w6 ? b : a)).form;
-  for (const f of forms) {
-    if (f.form !== topForm) continue;
-    const data = filteredBrute(f.form.samples, width, height, f.form.bpp);
-    const w6 = deflateSync(data, Z6).length + f.chunks + PNG_OVERHEAD;
-    cands.push({ form: f.form, choice: 'brute', data, chunks: f.chunks, w6, idx: cands.length });
+  if (small) {
+    for (const f of forms) {
+      if (f.form !== topForm) continue;
+      const data = filteredBrute(f.form.samples, width, height, f.form.bpp);
+      const w6 = deflateSync(data, Z6).length + f.chunks + PNG_OVERHEAD;
+      cands.push({ form: f.form, choice: 'brute', data, chunks: f.chunks, w6, idx: cands.length });
+    }
   }
 
   // Phase B: the three best by level-6 weight; each re-deflated at every winning level-9 set,
@@ -131,19 +141,37 @@ for (const id of readdirSync(I).sort()) {
     }
   }
 
-  // Phase C: the optimal-parse pass, on the winning stream, when it fits the work budget.
-  const bc = best.c;
-  let idat = best.idat ?? deflateSync(bc.data, Z6);
-  if (bc.data.length <= ZOPFLI_MAX_RAW && zopfliWork + bc.data.length <= ZOPFLI_WORK_CAP) {
-    zopfliWork += bc.data.length;
-    const out = await zopfli(bc.data, { numiterations: ZOPFLI_ITERS });
-    const bytes = out.length + bc.chunks + PNG_OVERHEAD;
-    if (bytes < best.bytes) {
-      idat = out;
-      best.bytes = bytes;
+  // Phase C: the optimal-parse pass on the level-9-ranked best candidate. The ranking screens
+  // every form and choice by its level-9 default stream — the rank the pass agrees with, and a
+  // form the level-6 probe prunes can still win here — then the best is recompressed. The pass
+  // runs on the small streams and on the second mid-size one (the first is skipped: its gain per
+  // second is the smallest of the bigs).
+  const pass = small || (mediumPasses > 0 && mediumSeen > 0);
+  if (!small) mediumSeen += 1;
+  const pool = [];
+  if (pass) {
+    for (const f of forms) {
+      for (const choice of CHOICES) {
+        const data = f.cache.get(choice);
+        pool.push({ data, chunks: f.chunks, form: f.form, choice, l9: deflateSync(data, L9).length + f.chunks + PNG_OVERHEAD });
+      }
     }
+    for (const c of cands) {
+      if (c.choice !== 'brute') continue;
+      pool.push({ data: c.data, chunks: c.chunks, form: c.form, choice: 'brute', l9: deflateSync(c.data, L9).length + c.chunks + PNG_OVERHEAD });
+    }
+    pool.sort((a, b) => a.l9 - b.l9);
+  }
+  const pick = pool.find((c) => c.data.length <= (small ? SMALL_MAX : MEDIUM_MAX)) ?? null;
+  if (pass && pick !== null) {
+    if (!small) mediumPasses -= 1;
+    const out = await zopfli(pick.data, { numiterations: ZOPFLI_ITERS });
+    const bytes = out.length + pick.chunks + PNG_OVERHEAD;
+    if (bytes < best.bytes) best = { c: pick, idat: out, bytes };
   }
 
+  const bc = best.c;
+  const idat = best.idat ?? deflateSync(bc.data, Z6);
   const chunks = [['IHDR', ihdrOf(width, height, bc.form.colourType)]];
   if (bc.form.plte !== null) chunks.push(['PLTE', bc.form.plte]);
   if (bc.form.trns !== null) chunks.push(['tRNS', bc.form.trns]);

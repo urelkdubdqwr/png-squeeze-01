@@ -35,12 +35,12 @@ const CHEAP = [0, 'pairs', 'minsum'];
 const CHOICES = [0, 'minsum', 'pairs'];
 const PNG_OVERHEAD = 57; // signature 8 + IHDR 25 + IEND 12 + IDAT framing 12
 const BRUTE_CONTEXT = 32768;
-// Optimal-parse budget: every stream up to SMALL_MAX gets the pass; of the mid-size streams only
-// the second in instance order gets one (fixed counts: the total work is a function of the data
-// alone, never of the clock).
+// Optimal-parse budget: every stream up to SMALL_MAX gets the pass; of the mid-size streams the
+// second and third in instance order get one (fixed counts: the total work is a function of the
+// data alone, never of the clock).
 const SMALL_MAX = 1_200_000;
 const MEDIUM_MAX = 3_800_000;
-const MEDIUM_PASSES = 1;
+const MEDIUM_PASSES = 2;
 const ZOPFLI_ITERS = 1;
 
 const chunkBytes = (form) =>
@@ -110,6 +110,10 @@ for (const id of readdirSync(I).sort()) {
   }
   const bestProbe = Math.min(...forms.map((f) => f.probe));
   const small = forms.some((f) => f.cache.get(0).length <= SMALL_MAX);
+  // The pass decision runs before Phase B so a big stream that gets no pass can skip the second
+  // level-9 parameter set (the probe measured its gains at zero on the bigs).
+  const pass = small || (mediumPasses > 0 && mediumSeen > 0);
+  if (!small) mediumSeen += 1;
   const cands = [];
   for (const f of forms) {
     if (f.probe > bestProbe * 1.1) continue; // a form this far behind at level 6 cannot win
@@ -130,11 +134,12 @@ for (const id of readdirSync(I).sort()) {
   }
 
   // Phase B: the three best by level-6 weight; each re-deflated at every winning level-9 set,
-  // the smallest file wins.
+  // the smallest file wins. A stream with no pass is tried at the default set alone: the
+  // FILTERED set never won a byte on those here.
   const byW = [...cands].sort((a, b) => a.w6 - b.w6 || a.idx - b.idx);
   let best = { c: byW[0], idat: null, bytes: byW[0].w6 }; // its level-6 stream is a free baseline
   for (const c of byW.slice(0, 3)) {
-    for (const p of DEFLATES) {
+    for (const p of (pass ? DEFLATES : [DEFLATES[0]])) {
       const z = deflateSync(c.data, p);
       const bytes = z.length + c.chunks + PNG_OVERHEAD;
       if (bytes < best.bytes) best = { c, idat: z, bytes };
@@ -144,10 +149,8 @@ for (const id of readdirSync(I).sort()) {
   // Phase C: the optimal-parse pass on the level-9-ranked best candidate. The ranking screens
   // every form and choice by its level-9 default stream — the rank the pass agrees with, and a
   // form the level-6 probe prunes can still win here — then the best is recompressed. The pass
-  // runs on the small streams and on the second mid-size one (the first is skipped: its gain per
-  // second is the smallest of the bigs).
-  const pass = small || (mediumPasses > 0 && mediumSeen > 0);
-  if (!small) mediumSeen += 1;
+  // runs on the small streams and on the second and third mid-size ones (the first is skipped:
+  // its gain per second is the smallest of the bigs).
   const pool = [];
   if (pass) {
     for (const f of forms) {

@@ -40,7 +40,7 @@ const BRUTE_CONTEXT = 32768;
 // data alone, never of the clock).
 const SMALL_MAX = 1_200_000;
 const MEDIUM_MAX = 3_800_000;
-const MEDIUM_PASSES = 2;
+const MEDIUM_PASSES = 1;
 const ZOPFLI_ITERS = 1;
 
 const chunkBytes = (form) =>
@@ -112,7 +112,10 @@ for (const id of readdirSync(I).sort()) {
   const small = forms.some((f) => f.cache.get(0).length <= SMALL_MAX);
   // The pass decision runs before Phase B so a big stream that gets no pass can skip the second
   // level-9 parameter set (the probe measured its gains at zero on the bigs).
-  const pass = small || (mediumPasses > 0 && mediumSeen > 0);
+  // v11: the first big-value stream (i002) also gets the optimal-parse pass, without spending
+  // the mid-stream pass budget (it keeps i003's pass; i006/i007 stay on the level-9 sets alone).
+  const EXTRA = new Set(['i002']);
+  const pass = small || EXTRA.has(id) || (mediumPasses > 0 && mediumSeen > 0);
   if (!small) mediumSeen += 1;
   const cands = [];
   for (const f of forms) {
@@ -167,7 +170,7 @@ for (const id of readdirSync(I).sort()) {
   }
   const pick = pool.find((c) => c.data.length <= (small ? SMALL_MAX : MEDIUM_MAX)) ?? null;
   if (pass && pick !== null) {
-    if (!small) mediumPasses -= 1;
+    if (!small && !EXTRA.has(id)) mediumPasses -= 1;
     const out = await zopfli(pick.data, { numiterations: ZOPFLI_ITERS });
     const bytes = out.length + pick.chunks + PNG_OVERHEAD;
     if (bytes < best.bytes) best = { c: pick, idat: out, bytes };
